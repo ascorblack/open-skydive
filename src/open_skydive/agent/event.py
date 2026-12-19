@@ -25,6 +25,7 @@ class TaskEvent:
         "stop",
         "error",
         "steps",
+        "assistant",
     ]
     text: str
     question_id: str | None = None

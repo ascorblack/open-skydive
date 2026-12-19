@@ -33,10 +33,18 @@ class Turn:
 
 class Conversation:
     def __init__(
-        self, prompt: str, schema: dict, *, compact_tokens: int | None = None, keep_turns: int = 1
+        self,
+        prompt: str,
+        schema: dict | None,
+        *,
+        compact_tokens: int | None = None,
+        keep_turns: int = 1,
+        image_first: bool = False,
     ) -> None:
+        """`image_first` lets a local server reuse the screenshot when only the text changed."""
+        self._image_first = image_first
         self._prompt = prompt
-        self._schema_text = json.dumps(schema, separators=(",", ":"))
+        self._schema_text = "" if schema is None else json.dumps(schema, separators=(",", ":"))
         self.pending_summary: tuple[Turn, ...] | None = None
         self._compact_tokens = compact_tokens
         self._keep_turns = keep_turns
@@ -121,7 +129,8 @@ class Conversation:
 
     def _system_text(self) -> str:
         today = date.today().isoformat()
-        return f"{self._prompt}\n\nToday's date is {today}.\n\nReply schema:\n{self._schema_text}"
+        text = f"{self._prompt}\n\nToday's date is {today}."
+        return f"{text}\n\nReply schema:\n{self._schema_text}" if self._schema_text else text
 
     def messages(self, state: str, jpeg: bytes) -> list[dict]:
         with self._lock:
@@ -130,21 +139,19 @@ class Conversation:
             messages = [{"role": "system", "content": self._system_text()}]
             for turn in self._turns:
                 messages.extend(turn.reasoning)
-                messages.append({"role": turn.role, "content": turn.text})
+                messages.append(message_of(turn))
             if messages[-1]["role"] == "user":
                 last_text = messages.pop()["content"]
                 current_text = f"{last_text}\n\n{state}"
             else:
                 current_text = state
-            messages.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "input_text", "text": current_text},
-                        {"type": "input_image", "image_url": jpeg_data_url(jpeg)},
-                    ],
-                }
-            )
+            content = [
+                {"type": "input_text", "text": current_text},
+                {"type": "input_image", "image_url": jpeg_data_url(jpeg)},
+            ]
+            if self._image_first:
+                content.reverse()
+            messages.append({"role": "user", "content": content})
             return messages
 
     def _keep_state(self, state: str) -> None:
@@ -153,6 +160,14 @@ class Conversation:
             self._turns.append(Turn("user", f"{last.text}\n\n{state}"))
         else:
             self._turns.append(Turn("user", state))
+
+
+def message_of(turn: Turn) -> dict:
+    """Earlier replies carry typed content, the one form llama.cpp and vLLM both accept."""
+    if turn.role == "user":
+        return {"role": "user", "content": turn.text}
+    content = [{"type": "output_text", "text": turn.text}]
+    return {"type": "message", "role": turn.role, "content": content}
 
 
 def require_text(value: str, name: str) -> None:

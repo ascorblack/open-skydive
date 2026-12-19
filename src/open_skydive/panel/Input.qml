@@ -56,7 +56,7 @@ Window {
     readonly property color micAccent: "#ff9f0a"
     readonly property color transcribingAccent: "#8e5e15"
     readonly property color restingBlue: "#0a84ff"
-    readonly property int baseFlags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowTransparentForInput
+    readonly property int baseFlags: (Qt.platform.os === "windows" ? Qt.Tool : 0) | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowTransparentForInput
 
     signal submitted(string text)
     signal choicePicked(int index)

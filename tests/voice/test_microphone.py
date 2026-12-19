@@ -776,6 +776,7 @@ def test_the_microphone_signals_carry_the_segment_events_in_order(audio):
     order = []
     mic.speech_started.connect(lambda uid: order.append(("started", uid)))
     mic.snapshot.connect(lambda uid, data: order.append(("snapshot", uid, len(data))))
+    mic.paused.connect(lambda uid, data: order.append(("paused", uid, len(data))))
     mic.finished.connect(lambda uid, data: order.append(("finished", uid, len(data))))
     stream = pcm(silent_frames(LEAD_FRAMES), speech_frames(12), silent_frames(END_PAUSE_FRAMES))
 
@@ -785,8 +786,8 @@ def test_the_microphone_signals_carry_the_segment_events_in_order(audio):
 
     kinds = [entry[0] for entry in order]
     assert kinds[0] == "started"
-    assert kinds[-2:] == ["snapshot", "finished"]
-    assert kinds.count("snapshot") == 2
+    assert kinds[-2:] == ["paused", "finished"]
+    assert kinds.count("snapshot") == 1
     assert kinds.count("finished") == 1
     assert len({entry[1] for entry in order}) == 1
     finished_size = next(entry[2] for entry in order if entry[0] == "finished")

@@ -63,6 +63,7 @@ class Job:
     utterance_id: int
     pcm: bytes
     final: bool
+    settled: bool = False
 
 
 class Utterance:
@@ -75,7 +76,7 @@ class Utterance:
         self._trim_index = 0
         self._revision = 0
 
-    def advance(self, pcm: bytes, *, final: bool) -> SpeechUpdate:
+    def advance(self, pcm: bytes, *, final: bool, settled: bool = False) -> SpeechUpdate:
         samples = decode_samples(pcm)
         return self.finish(samples) if final else self.listen(samples)
 
@@ -144,7 +145,9 @@ class Utterance:
 
 
 class SpeechStream(Protocol):
-    def advance(self, pcm: bytes, *, final: bool) -> SpeechUpdate: ...
+    def advance(self, pcm: bytes, *, final: bool, settled: bool = False) -> SpeechUpdate:
+        """`settled` says the speaker paused, so `uncertain` should hold the words so far."""
+        ...
 
 
 type StartUtterance = Callable[[int], SpeechStream]
@@ -160,7 +163,7 @@ class Transcriber(QObject):
         self._loaded: Future[None] = Future()
         self._condition = threading.Condition()
         self._finals: deque[tuple[int, bytes]] = deque()
-        self._snapshots: dict[int, bytes] = {}
+        self._snapshots: dict[int, tuple[bytes, bool]] = {}
         self._finished: set[int] = set()
         self._generation = 0
         self._closed = False
@@ -170,12 +173,12 @@ class Transcriber(QObject):
         self._worker.start()
         self._loaded.result()
 
-    def listen(self, utterance_id: int, pcm: bytes) -> None:
+    def listen(self, utterance_id: int, pcm: bytes, *, settled: bool = False) -> None:
         _require_whole_samples(pcm)
         with self._condition:
             if utterance_id in self._finished:
                 return
-            self._snapshots[utterance_id] = pcm
+            self._snapshots[utterance_id] = pcm, settled
             self._condition.notify()
 
     def finish(self, utterance_id: int, pcm: bytes) -> None:
@@ -221,9 +224,8 @@ class Transcriber(QObject):
                 utterance_id, pcm = self._finals.popleft()
                 return Job(self._generation, utterance_id, pcm, final=True)
             utterance_id = next(iter(self._snapshots))
-            return Job(
-                self._generation, utterance_id, self._snapshots.pop(utterance_id), final=False
-            )
+            pcm, settled = self._snapshots.pop(utterance_id)
+            return Job(self._generation, utterance_id, pcm, final=False, settled=settled)
 
     def _run(self, job: Job, start: StartUtterance) -> None:
         try:
@@ -243,7 +245,7 @@ class Transcriber(QObject):
             self._utterances[job.utterance_id] = utterance
         if job.final:
             del self._utterances[job.utterance_id]
-        return utterance.advance(job.pcm, final=job.final)
+        return utterance.advance(job.pcm, final=job.final, settled=job.settled)
 
     def _is_current(self, job: Job) -> bool:
         with self._condition:

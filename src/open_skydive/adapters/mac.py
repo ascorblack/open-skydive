@@ -2,6 +2,7 @@ import logging
 import os
 import time
 from collections.abc import Callable
+from functools import partial
 from typing import Any, Protocol
 
 import AppKit as _AppKit
@@ -9,10 +10,20 @@ import Quartz as _Quartz
 from dexter_adapter_mac import MacAdapter
 from dexter_client import ensure_permissions
 from pynput import keyboard
-from PySide6.QtCore import QCoreApplication, QObject, QThread, Signal, Slot
+from PySide6.QtCore import QCoreApplication, QThread
 from PySide6.QtGui import QGuiApplication, QWindow
 from PySide6.QtQuick import QQuickWindow
 
+from open_skydive.adapters.keys import (
+    EscapePair,
+    FocusError,
+    InputMonitoringMissing,
+    MainThreadCalls,
+    PynputKey,
+    ShortcutTap,
+    parse_shortcut,
+)
+from open_skydive.adapters.mac_mouse import MouseTap
 from open_skydive.adapters.panel_mouse import PanelMouse
 
 AppKit: Any = _AppKit
@@ -22,7 +33,6 @@ logger = logging.getLogger(__name__)
 
 FOCUS_WAIT_S = 2.0
 FOCUS_POLL_S = 0.02
-STOP_WINDOW_S = 1.0
 INPUT_MONITORING = "Input Monitoring"
 MONITORING_TEXT = (
     "Input Monitoring is missing, so the shortcut and the double Escape cannot work. "
@@ -31,11 +41,11 @@ MONITORING_TEXT = (
 )
 LISTENER_SETTLE_S = 0.2
 
-PynputKey = keyboard.Key | keyboard.KeyCode | None
 ListenerFactory = Callable[..., Any]
 PanelMouseFactory = Callable[[QQuickWindow, int], Any]
 
 
+PANEL_MOUSE: PanelMouseFactory = partial(PanelMouse, make_tap=MouseTap)
 MICROPHONE_REASON = "OpenSkydive listens to your voice to hear the task you ask it to do."
 
 
@@ -44,14 +54,6 @@ def name_process(name: str) -> None:
     info["CFBundleName"] = name
     info["NSMicrophoneUsageDescription"] = MICROPHONE_REASON
     AppKit.NSProcessInfo.processInfo().setProcessName_(name)
-
-
-class FocusError(RuntimeError):
-    pass
-
-
-class InputMonitoringMissing(RuntimeError):
-    pass
 
 
 class InputMonitoring(Protocol):
@@ -101,76 +103,6 @@ class AppKitWorkspace:
         AppKit.NSWorkspace.sharedWorkspace().notificationCenter().removeObserver_(token)
 
 
-class MainThreadCalls(QObject):
-    requested = Signal(object)
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.requested.connect(self.run)
-        self.closed = False
-
-    def post(self, call: Callable[[], None]) -> None:
-        self.requested.emit(call)
-
-    @Slot(object)
-    def run(self, call: Callable[[], None]) -> None:
-        if not self.closed:
-            call()
-
-
-def parse_shortcut(shortcut: str) -> Any:
-    name = shortcut.removeprefix("<").removesuffix(">")
-    if name not in keyboard.Key.__members__:
-        raise ValueError(
-            f"The shortcut {shortcut!r} is not a pynput key name. Use a name such as alt_r."
-        )
-    return keyboard.Key[name].value
-
-
-def raw_key(key: PynputKey) -> Any:
-    return key.value if isinstance(key, keyboard.Key) else key
-
-
-class ShortcutTap:
-    def __init__(self, shortcut_key: Any, tapped: Callable[[], None]) -> None:
-        self.shortcut_key = shortcut_key
-        self.tapped = tapped
-        self.armed = False
-
-    def press(self, key: PynputKey) -> None:
-        self.armed = raw_key(key) == self.shortcut_key
-
-    def release(self, key: PynputKey) -> None:
-        if raw_key(key) != self.shortcut_key:
-            return
-        armed, self.armed = self.armed, False
-        if armed:
-            self.tapped()
-
-
-class EscapePair:
-    def __init__(self, clock: Callable[[], float], fired: Callable[[], None]) -> None:
-        self.clock = clock
-        self.fired = fired
-        self.down = False
-        self.first_press_at: float | None = None
-
-    def press(self, key: PynputKey) -> None:
-        if key != keyboard.Key.esc or self.down:
-            return
-        self.down = True
-        now = self.clock()
-        if self.first_press_at is not None and now - self.first_press_at <= STOP_WINDOW_S:
-            self.first_press_at = None
-            self.fired()
-        else:
-            self.first_press_at = now
-
-    def release(self, key: PynputKey) -> None:
-        if key == keyboard.Key.esc:
-            self.down = False
-
-
 class Mac:
     def __init__(
         self,
@@ -181,7 +113,7 @@ class Mac:
         workspace: Workspace | None = None,
         input_monitoring: InputMonitoring | None = None,
         own_pid: int | None = None,
-        panel_mouse_factory: PanelMouseFactory = PanelMouse,
+        panel_mouse_factory: PanelMouseFactory = PANEL_MOUSE,
     ) -> None:
         self.own_pid = os.getpid() if own_pid is None else own_pid
         self.adapter = MacAdapter(hidden_app_pid=self.own_pid) if adapter is None else adapter

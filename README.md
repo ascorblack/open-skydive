@@ -16,6 +16,8 @@ Supported:
 - Concurrent execution – agent can start working before you are done speaking.
 - The panel and its bubbles are visible only to you. The agent does not see them, and its clicks pass through them.
 
+On Windows, follow [README-WINDOWS.md](README-WINDOWS.md) (in Russian).
+
 ## Quick start
 
 Tell your agent:

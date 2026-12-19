@@ -1614,7 +1614,7 @@ def test_pointer_window_and_area_report_the_input_in_frame_pixels(rig):
     assert "Editor" in seen.state
     news = rig.settle()
     assert news.last.held is None
-    assert f"pointer:Select:{Rect(100,50,200,100)}:3" in rig.thin.calls
+    assert f"pointer:Select:{Rect(100, 50, 200, 100)}:3" in rig.thin.calls
     line = next(line for line in news.results if "left press" in line)
     assert line.count("left press") == 1
     assert "left press at pixel (" in line
@@ -1623,7 +1623,9 @@ def test_pointer_window_and_area_report_the_input_in_frame_pixels(rig):
 
 def test_a_desktop_with_a_trace_folder_traces_each_pointer_step_there(monkeypatch, tmp_path):
     made = Rig(load_fakes(monkeypatch), monkeypatch)
-    made.desktop = Desktop(made.adapter, ADDRESS, 3.0, 1.0, 4, 3, 1.0, trace_dir=tmp_path / "pointer")
+    made.desktop = Desktop(
+        made.adapter, ADDRESS, 3.0, 1.0, 4, 3, 1.0, trace_dir=tmp_path / "pointer"
+    )
     made.desktop.open()
     try:
         made.thin.ends_with = PointerHow.COMPLETE

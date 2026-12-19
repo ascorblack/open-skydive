@@ -549,3 +549,12 @@ def test_action_needs_a_reference_to_the_proposed_outcome():
                 {"kind": "submit", "plan": PLAN, "actions": [dict(action, plan_item_id="other")]}
             )
         )
+
+
+def test_a_plan_item_may_number_its_instructions_with_json_numbers():
+    reply = parse_reply(
+        '{"kind":"submit","plan":[{"id":"g1","instruction_ids":[1],"item":"a","done":false}],'
+        '"actions":[{"id":"a1","tool":"press_key","keys":["enter"],"plan_item_id":"g1"}]}'
+    )
+
+    assert reply.plan[0].instruction_ids == ["1"]

@@ -11,7 +11,7 @@ Window {
     readonly property int padY: 9
 
     visible: shown && text.length > 0
-    flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
+    flags: (Qt.platform.os === "windows" ? Qt.Tool : 0) | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
         | Qt.WindowTransparentForInput
     color: "transparent"
     width: label.width + 2 * padX

@@ -22,6 +22,18 @@ OPTIONAL_ENV_NAMES = (
     "DEXTER_POINTER_RETRIES",
     "DEXTER_IDLE_REPLAYS",
     "DEXTER_API_KEY",
+    "PLANNER_PROFILE",
+    "FAST_PATH",
+    "ASSISTANT",
+    "MEMORY_DIR",
+    "JOURNAL",
+    "VOICE_URL",
+    "VOICE",
+    "VOICE_INTERRUPT",
+    "LISTEN_MODE",
+    "MICROPHONE",
+    "VAD_AGGRESSIVENESS",
+    "RECORD_SESSIONS",
     "SPEECH_BACKEND",
     "SPEECH_MODEL",
     "LISTEN_SHORTCUT",
@@ -397,5 +409,7 @@ def test_idle_timeout_is_configurable_and_positive(valid_env):
 def test_the_idle_timeout_must_fit_in_the_pointer_timeout(valid_env):
     valid_env.setenv("DEXTER_POINTER_TIMEOUT_S", "2")
     valid_env.setenv("DEXTER_IDLE_TIMEOUT_S", "2.5")
-    with pytest.raises(SettingsError, match="dexter_idle_timeout_s must be at most dexter_pointer_timeout_s"):
+    with pytest.raises(
+        SettingsError, match="dexter_idle_timeout_s must be at most dexter_pointer_timeout_s"
+    ):
         Settings.load()

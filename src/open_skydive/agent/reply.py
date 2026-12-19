@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 
 ActionId = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")]
 Text = Annotated[str, Field(min_length=1)]
+# Models number the instructions as JSON numbers as often as strings.
+InstructionId = Annotated[str, Field(min_length=1, coerce_numbers_to_str=True)]
 Pixel = Annotated[int, Field(strict=True)]
 
 CODE_FENCE = re.compile(r"\A```(?:json)?[ \t]*\n(.*)\n```\Z", re.DOTALL | re.IGNORECASE)
@@ -105,6 +107,14 @@ class WaitAction(Action):
     seconds: float = Field(gt=0, le=MAX_WAIT_S)
 
 
+class SwitchAction(Action):
+    """Only the compact format offers this. The full one names a window in `pointer` actions."""
+
+    id: ActionId
+    tool: Literal["switch"]
+    title: Text
+
+
 BasicAction = Annotated[
     PointerAction
     | ClickAction
@@ -113,7 +123,8 @@ BasicAction = Annotated[
     | ScrollAction
     | TypeAction
     | PressKeyAction
-    | WaitAction,
+    | WaitAction
+    | SwitchAction,
     Field(discriminator="tool"),
 ]
 
@@ -134,6 +145,7 @@ DesktopAction = Annotated[
     | TypeAction
     | PressKeyAction
     | WaitAction
+    | SwitchAction
     | ConfirmAction,
     Field(discriminator="tool"),
 ]
@@ -156,7 +168,7 @@ def require_unique_ids(ids: Sequence[str]) -> None:
 
 class PlanItem(Strict):
     id: Text
-    instruction_ids: list[Text] = Field(min_length=1)
+    instruction_ids: list[InstructionId] = Field(min_length=1)
     item: Text
     done: bool = Field(strict=True)
 
@@ -224,12 +236,21 @@ class Finish(Decision):
     text: Text
 
 
+class HandOver(Decision):
+    """The words are for the assistant. Only the compact profile offers this reply."""
+
+    kind: Literal["assistant"]
+
+
 Reply = Annotated[
     Submit | Edit | Continue | StopBatch | Ask | Say | Finish,
     Field(discriminator="kind"),
 ]
 
-REPLY_ADAPTER: TypeAdapter[Any] = TypeAdapter(Reply)
+SCHEMA_ADAPTER: TypeAdapter[Any] = TypeAdapter(Reply)
+REPLY_ADAPTER: TypeAdapter[Any] = TypeAdapter(
+    Annotated[Reply | HandOver, Field(discriminator="kind")]
+)
 
 
 def parse_reply(text: str) -> Reply:
@@ -260,11 +281,28 @@ def validate_references(reply: Reply) -> None:
 
 
 def reply_schema() -> dict:
-    return REPLY_ADAPTER.json_schema(by_alias=True)
+    schema = SCHEMA_ADAPTER.json_schema(by_alias=True)
+    del schema["$defs"]["SwitchAction"]
+    drop_union_member(schema, "#/$defs/SwitchAction")
+    return schema
 
 
-def load_prompt() -> str:
-    return resources.files("open_skydive.agent").joinpath("prompt.md").read_text("utf-8")
+def drop_union_member(node: Any, ref: str) -> None:
+    if isinstance(node, list):
+        for value in node:
+            drop_union_member(value, ref)
+    elif isinstance(node, dict):
+        if "oneOf" in node:
+            node["oneOf"] = [member for member in node["oneOf"] if member.get("$ref") != ref]
+            mapping = node.get("discriminator", {}).get("mapping", {})
+            for name in [name for name, target in mapping.items() if target == ref]:
+                del mapping[name]
+        for value in node.values():
+            drop_union_member(value, ref)
+
+
+def load_prompt(name: str = "prompt.md") -> str:
+    return resources.files("open_skydive.agent").joinpath(name).read_text("utf-8")
 
 
 def unwrap_code_fence(text: str) -> str:

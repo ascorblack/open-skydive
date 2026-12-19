@@ -23,7 +23,9 @@ def sdk(monkeypatch):
     sdk = Mock()
     sdk.load_model.return_value.heads = {"e2e": Mock(), "raw": Mock()}
     monkeypatch.setitem(sys.modules, "gigaam", sdk)
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(from_numpy=np.asarray))
+    monkeypatch.setitem(
+        sys.modules, "torch", SimpleNamespace(from_numpy=np.asarray, set_num_threads=Mock())
+    )
     sys.modules.pop(MODULE, None)
     yield sdk
     sys.modules.pop(MODULE, None)

@@ -5,30 +5,29 @@ import sys
 import threading
 import uuid
 from collections.abc import Callable
-from concurrent.futures import Future, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
 import click
 from dexter_client import PermissionMissing
-from PySide6.QtCore import Property, QCoreApplication, QObject, QSettings, Signal, Slot
+from PySide6.QtCore import Property, QCoreApplication, QObject, QSettings, QTimer, Signal, Slot
 from PySide6.QtWidgets import QApplication
 
-from open_skydive.adapters.mac import (
-    FocusError,
-    InputMonitoringMissing,
-    Mac,
-    name_process,
-)
+from open_skydive.adapters.keys import FocusError, InputMonitoringMissing
+from open_skydive.agent.compact import PROMPT as COMPACT_PROMPT
 from open_skydive.agent.conversation import Conversation, Instruction
 from open_skydive.agent.event import PointerNotices, TaskEvent
 from open_skydive.agent.model import Model
 from open_skydive.agent.reply import load_prompt, reply_schema
 from open_skydive.agent.task import CONFIRM_VERDICTS, Task
+from open_skydive.assistant.companion import Companion
 from open_skydive.desktop import Desktop
 from open_skydive.dexter_status import check_dexter
+from open_skydive.fast_path import FastPath, Stop, certain, match
 from open_skydive.panel.caption import Caption
+from open_skydive.panel.overlay import Highlight
 from open_skydive.panel.panel import Panel, VoiceState, WorkState
 from open_skydive.panel.tray import Tray
 from open_skydive.session_record import (
@@ -37,9 +36,11 @@ from open_skydive.session_record import (
     SessionRecord,
     SoundFormat,
     TaskRecord,
+    UnsavedRecord,
 )
 from open_skydive.settings import Settings, SettingsError
 from open_skydive.single_instance import AlreadyRunning, default_lock_path, hold_single_instance
+from open_skydive.timing import mark
 from open_skydive.voice.backends import BackendUnavailable, load_backend
 from open_skydive.voice.endpoint import Endpoint, new_instruction_id
 from open_skydive.voice.microphone import SAMPLE_BYTES, SAMPLE_RATE, Microphone
@@ -50,12 +51,21 @@ from open_skydive.voice.transcription import (
     TranscriptionFailure,
 )
 
+if sys.platform == "win32":
+    from open_skydive.adapters.windows import Windows as Host
+    from open_skydive.adapters.windows import name_process
+else:
+    from open_skydive.adapters.mac import Mac as Host
+    from open_skydive.adapters.mac import name_process
+
 logger = logging.getLogger(__name__)
 
 APP_NAME = "OpenSkydive"
 ORGANIZATION = "Steelman"
 SHOW_BATCH_STEPS_KEY = "show_batch_steps"
 SHOW_SPEECH_KEY = "show_speech"
+MICROPHONE_KEY = "microphone"
+ECHO_TAIL_MS = 250
 STOP_NOTE = (
     "The user stopped the previous task. Its batch was ended, so earlier work may be half done. "
     "Check the screen before you assume anything about it."
@@ -89,6 +99,7 @@ class Run:
     choices: tuple[str, ...] = ()
     instructed: bool = False
     released: bool = False
+    words: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -112,12 +123,13 @@ class App(QObject):
     show_batch_steps_changed = Signal(bool)
     show_speech_changed = Signal(bool)
     dexter_checked = Signal(object)
+    fast_command_done = Signal(object, object)
 
     def __init__(
         self,
         settings: Settings,
         panel: Panel,
-        mac: Mac,
+        mac: Host,
         microphone: Microphone,
         transcriber: Transcriber,
         make_task: Callable[[TaskRecord], Task],
@@ -127,8 +139,16 @@ class App(QObject):
         make_conversation: Callable[[], Conversation],
         sequences: Sequences,
         check_dexter: Callable[[], str | None],
+        fast_path: FastPath | None = None,
+        highlight: Highlight | None = None,
+        companion: Companion | None = None,
     ) -> None:
         super().__init__()
+        self._companion = companion
+        self._fast_path = fast_path
+        self._fast_pool = ThreadPoolExecutor(1, "fast-path")
+        self._highlight = highlight
+        self._highlighted: set[str] = set()
         self._settings = settings
         self._panel = panel
         self._mac = mac
@@ -156,6 +176,12 @@ class App(QObject):
         self.run_ended.connect(self._finish_run)
         self.focus_requested.connect(self._restore_focus_now)
         self.dexter_checked.connect(self._show_dexter_check)
+        self.fast_command_done.connect(self._finish_fast_command)
+        if companion is not None:
+            companion.is_hearing = lambda: bool(self._heard)
+            companion.wants_desktop.connect(self._plan_for_assistant)
+            companion.speaking.connect(self._hear_around_the_voice)
+            companion.busy.connect(self._show_thinking)
         panel.submitted.connect(self._submit_from_panel)
         panel.choice_picked.connect(self._pick_choice)
         panel.toggle_requested.connect(self.toggle_listening)
@@ -178,6 +204,7 @@ class App(QObject):
         panel.set_show_speech(self._read_show_speech())
         microphone.speech_started.connect(self._begin_utterance)
         microphone.snapshot.connect(self._listen)
+        microphone.paused.connect(self._listen_in_pause)
         microphone.finished.connect(self._finish_utterance)
         microphone.error.connect(self._show_microphone_error)
         transcriber.updated.connect(self._take_update)
@@ -203,7 +230,7 @@ class App(QObject):
             f"Model {self._settings.openai_model} at {self._settings.openai_base_url}. "
             "Instructions and screenshots go to that endpoint. "
             "Early planning while you speak adds requests to it. "
-            "Audio stays on this Mac. " + dexter_line(self._settings.dexter_server_url)
+            "Audio stays on this computer. " + dexter_line(self._settings.dexter_server_url)
         )
         self._mac.place(self._panel.input_window, self._panel.notices_window)
         self._panel.show()
@@ -213,12 +240,18 @@ class App(QObject):
             missing = self._mac.request_permissions() + self._microphone.request_permission()
             if missing:
                 raise PermissionsNeeded(missing)
+            hold = (
+                {"hold": (self.start_listening, self.finish_listening)}
+                if self._settings.listen_mode == "hold"
+                else {}
+            )
             self._mac.start(
                 self._settings.listen_shortcut,
                 self.toggle_listening,
                 self.stop,
                 self._panel.input_window,
                 self._panel.notify,
+                **hold,
             )
         except STARTUP_ERRORS as error:
             self._startup_error = str(error)
@@ -262,8 +295,14 @@ class App(QObject):
     @Slot()
     def _open_settings_file(self) -> None:
         path = Path(str(Settings.model_config["env_file"])).resolve()
+        command = (
+            ["notepad.exe", str(path)] if sys.platform == "win32" else ["open", "-t", str(path)]
+        )
+        if sys.platform == "win32":
+            subprocess.Popen(command)
+            return
         try:
-            subprocess.run(["open", "-t", str(path)], check=True, capture_output=True, text=True)
+            subprocess.run(command, check=True, capture_output=True, text=True)
         except subprocess.CalledProcessError as error:
             self._panel.notify(f"The settings file did not open: {error.stderr.strip()}")
 
@@ -308,6 +347,8 @@ class App(QObject):
     @Slot()
     def toggle_listening(self) -> None:
         self._require_open()
+        if self._listening and self._companion is not None and self._companion.hush():
+            return
         logger.info("listening toggle requested, now %s", self._listening)
         if self._listening:
             self._mute()
@@ -319,15 +360,35 @@ class App(QObject):
             self._microphone.start()
         logger.info("listening is now %s", self._listening)
 
+    def start_listening(self) -> None:
+        if not self._listening:
+            self.toggle_listening()
+
+    def finish_listening(self) -> None:
+        """The push-to-talk key went up. What was said so far still counts."""
+        if not self._listening:
+            return
+        self._listening = False
+        self._microphone.finish_and_stop()
+        self._show_listening()
+        self._release_unused_run()
+
     @Slot()
     def stop(self) -> None:
+        self._stop(mute=True)
+
+    def _stop(self, *, mute: bool) -> None:
+        if self._fast_path is not None:
+            self._fast_path.stop()
+        if self._companion is not None:
+            self._companion.hush()
         run, self._run = self._run, None
         self._panel.set_question("", [])
         self._show_running(False)
         self._panel.set_task("")
         self._caption.clear()
         self._forget_speech()
-        if self._listening and not self._closed:
+        if mute and self._listening and not self._closed:
             self._mute()
         if run is not None and run.instructed:
             self._stopping.add(run)
@@ -377,11 +438,16 @@ class App(QObject):
         self._mac.close()
         self._transcriber.close()
         self._caption.close()
+        if self._highlight is not None:
+            self._highlight.close()
+        if self._companion is not None:
+            self._companion.close()
+        self._fast_pool.shutdown(wait=False, cancel_futures=True)
         self._tray.close()
 
     def _runs_unfinished(self, run: Run | None) -> bool:
-        ending = {run, *self._stopping} - {None}
-        pending = [ended.future for ended in ending if ended.future is not None]
+        ending = {run, *self._stopping}
+        pending = [ended.future for ended in ending if ended is not None and ended.future]
         _, not_done = wait(pending, timeout=SHUTDOWN_WAIT_S)
         return bool(not_done)
 
@@ -403,13 +469,14 @@ class App(QObject):
         if self._closed:
             raise RuntimeError("The app has quit.")
 
-    def _touch_session(self) -> SessionRecord:
+    def _touch_session(self) -> SessionRecord | UnsavedRecord:
         return self._sequences.touch(busy=self._run is not None)
 
     def _open_run(self) -> Run:
         logger.info("task start")
         record = TaskRecord(self._touch_session(), uuid.uuid4().hex[:8])
         record.event(EventKind.TASK_OPEN)
+        self._highlighted.clear()
         run = Run(task=self._make_task(record), record=record)
         self._run = run
         self._start_pump(run)
@@ -427,6 +494,76 @@ class App(QObject):
         if self._startup_error is not None:
             self._panel.notify(self._startup_error)
             return
+        if self._take_fast_command(instruction, question_id):
+            return
+        if (
+            self._companion is not None
+            and question_id is None
+            and self._companion.take(instruction.text)
+        ):
+            self._release_unused_run()
+            return
+        self._plan_instruction(instruction, question_id)
+
+    def _take_fast_command(self, instruction: Instruction, question_id: str | None) -> bool:
+        """Runs a known command at once. A task in progress keeps every word but a stop word."""
+        if self._fast_path is None:
+            return False
+        command = match(instruction.text)
+        if isinstance(command, Stop):
+            self._stop(mute=False)
+            self._panel.notify("Stopped")
+            return True
+        if (
+            command is None
+            or question_id is not None
+            or (self._run is not None and self._run.instructed)
+        ):
+            return False
+        mark("fast_dispatch")
+        self._panel.set_task(instruction.text)
+        future = self._fast_pool.submit(self._fast_path.run, command)
+        future.add_done_callback(partial(self.fast_command_done.emit, instruction))
+        return True
+
+    @Slot(object, object)
+    def _finish_fast_command(self, instruction: Instruction, future: Future) -> None:
+        if self._closed or future.cancelled():
+            return
+        error = future.exception()
+        if error is not None:
+            logger.error("fast command failed", exc_info=error)
+            self._panel.notify(f"The command failed: {error}")
+        elif not future.result():
+            self._plan_instruction(instruction, None)
+            return
+        mark("fast_done")
+        if self._run is None or not self._run.instructed:
+            self._panel.set_task("")
+
+    @Slot(str)
+    def _plan_for_assistant(self, text: str) -> None:
+        self._plan_instruction(Instruction(new_instruction_id(), text, None), None)
+
+    @Slot(bool)
+    def _hear_around_the_voice(self, speaking: bool) -> None:  # noqa: FBT001
+        if self._settings.voice_interrupt:
+            return
+        if speaking:
+            self._microphone.set_deaf(True)
+            return
+        QTimer.singleShot(ECHO_TAIL_MS, self, self._hear_again)
+
+    def _hear_again(self) -> None:
+        if self._companion is not None and not self._companion.is_speaking:
+            self._microphone.set_deaf(False)
+
+    @Slot(bool)
+    def _show_thinking(self, busy: bool) -> None:  # noqa: FBT001
+        if self._run is None or not self._run.instructed:
+            self._panel.set_work(WorkState.THINKING if busy else WorkState.NONE)
+
+    def _plan_instruction(self, instruction: Instruction, question_id: str | None) -> None:
         run = self._run if self._run is not None else self._open_run()
         if not self._send_to_task(run, instruction, question_id):
             logger.info(
@@ -437,6 +574,7 @@ class App(QObject):
             run = self._open_run()
             if not self._send_to_task(run, instruction, None):
                 raise RuntimeError(f"a new task refused instruction {instruction.instruction_id}")
+        run.words.append(instruction.text)
         if not run.instructed:
             run.instructed = True
             self._show_running(True)
@@ -464,7 +602,7 @@ class App(QObject):
             "message %s to the task (answer to %s): %s",
             instruction.instruction_id,
             question_id,
-            instruction.text,
+            self._loggable(instruction.text),
         )
         run.record.event(
             EventKind.USER_MESSAGE,
@@ -480,9 +618,13 @@ class App(QObject):
         self._panel.set_task(" ".join(run.told))
         return True
 
+    def _loggable(self, text: str) -> str:
+        """The log leaves the app, so it holds words only when the user records sessions."""
+        return text if self._settings.record_sessions else f"{len(text)} characters"
+
     async def _pump(self, run: Run) -> None:
         async for event in run.task.run():
-            logger.info("task event %s: %s", event.kind, event.text)
+            logger.info("task event %s: %s", event.kind, self._loggable(event.text))
             self.event_arrived.emit(run, event)
 
     @Slot(str)
@@ -530,7 +672,8 @@ class App(QObject):
             "say": self._show_say,
             "notice": self._show_notice,
             "stop": self._show_notice,
-            "finish": partial(self._show_notice_and_state, WorkState.DONE),
+            "finish": self._show_result,
+            "assistant": self._hand_to_assistant,
             "error": partial(self._show_notice_and_state, WorkState.ERROR),
             "steps": self._show_steps,
         }
@@ -543,6 +686,8 @@ class App(QObject):
         run.confirming = event.confirm
         run.choices = event.choices
         self._panel.set_question(event.text, list(event.choices))
+        if self._companion is not None:
+            self._companion.say(event.text)
         self._set_run_state(run, WorkState.ASKING)
 
     def _show_answer_accepted(self, run: Run, event: TaskEvent) -> None:
@@ -561,9 +706,27 @@ class App(QObject):
 
     def _show_steps(self, run: Run, event: TaskEvent) -> None:
         self._panel.set_steps(event.steps)
+        for step in event.steps:
+            if self._highlight is None or step.at is None or step.state == "queued":
+                continue
+            if step.id not in self._highlighted:
+                self._highlighted.add(step.id)
+                self._highlight.show(step.at.x, step.at.y)
 
     def _show_notice(self, run: Run, event: TaskEvent) -> None:
         self._panel.notify(event.text)
+
+    def _show_result(self, run: Run, event: TaskEvent) -> None:
+        if self._companion is None:
+            self._panel.notify(event.text)
+        else:
+            self._companion.say(event.text)
+            self._companion.log(f"Задача: {'; '.join(run.words)} Итог: {event.text}")
+        self._set_run_state(run, WorkState.DONE)
+
+    def _hand_to_assistant(self, run: Run, event: TaskEvent) -> None:
+        if self._companion is not None:
+            self._companion.ask(" ".join(run.words), may_use_desktop=False)
 
     def _show_notice_and_state(self, state: WorkState, run: Run, event: TaskEvent) -> None:
         self._panel.notify(event.text)
@@ -679,8 +842,15 @@ class App(QObject):
             self._transcriber.listen(utterance_id, pcm)
 
     @Slot(int, bytes)
+    def _listen_in_pause(self, utterance_id: int, pcm: bytes) -> None:
+        mark("pause", utterance=utterance_id)
+        if utterance_id in self._heard:
+            self._transcriber.listen(utterance_id, pcm, settled=True)
+
+    @Slot(int, bytes)
     def _finish_utterance(self, utterance_id: int, pcm: bytes) -> None:
         if utterance_id in self._heard:
+            mark("speech_end", utterance=utterance_id)
             self._utterance_pcm[utterance_id] = pcm
             self._show_voice()
             self._transcriber.finish(utterance_id, pcm)
@@ -691,17 +861,27 @@ class App(QObject):
         if heard is None or self._closed:
             logger.info("dropped an update of discarded utterance %d", update.utterance_id)
             return
+        if not update.final:
+            self._end_early(heard, update)
         fragment = self._endpoint.fragment
         self._deliver(heard, self._endpoint.update(update))
         if fragment and not self._endpoint.fragment:
             self._panel.set_question("", [])
         if update.final:
+            mark("transcript", utterance=update.utterance_id)
             self._record_utterance(update)
             del self._heard[update.utterance_id]
             self._release_unused_run()
             self._show_speech_end()
         else:
             self._show_work()
+
+    def _end_early(self, heard: Heard, update: SpeechUpdate) -> None:
+        """A complete known command does not wait for the rest of the end pause."""
+        if self._fast_path is None or heard.question_id is not None or not update.uncertain:
+            return
+        if certain(match(update.text)):
+            self._microphone.finish_early(update.utterance_id)
 
     def _show_speech_end(self) -> None:
         if self._endpoint.fragment and not self._heard:
@@ -800,10 +980,22 @@ def main() -> None:
 
     name_process(APP_NAME)
     qt = QApplication(sys.argv)
-    mac = Mac()
+    app, panel = build_app(settings)
+    app.start()
+    qt.aboutToQuit.connect(app.quit)
+    exit_code = qt.exec()
+    panel.close()
+    instance.close()
+    sys.exit(exit_code)
+
+
+def build_app(settings: Settings, microphone: Microphone | None = None) -> tuple[App, Panel]:
+    mac = Host()
+    compact = settings.planner_profile == "compact"
+    on_windows = sys.platform == "win32"
     address = settings.dexter_address
-    prompt = load_prompt()
-    schema = reply_schema()
+    prompt = load_prompt(COMPACT_PROMPT) if compact else load_prompt()
+    schema = None if compact else reply_schema()
 
     def make_task(record: TaskRecord) -> Task:
         model = Model(settings, record)
@@ -817,6 +1009,8 @@ def main() -> None:
                 settings.dexter_idle_replays,
                 settings.wait_still_s,
                 trace_dir=record.pointer_dir,
+                host=mac if on_windows else None,
+                compact=compact,
             ),
             model,
             app.conversation,
@@ -826,30 +1020,63 @@ def main() -> None:
             lookahead_steps=settings.lookahead_steps,
             pointer_notices=app.pointer_notices,
             restore_focus=lambda: app.restore_focus_from_task(),
+            prefill=compact,
+            recall=None if companion is None else companion.recall,
         )
 
     transcriber = open_transcriber(settings)
     panel = Panel()
     tray = Tray()
+    preferences = QSettings(ORGANIZATION, APP_NAME)
+    chosen = str(preferences.value(MICROPHONE_KEY, settings.microphone))
+    if microphone is None:
+        microphone = Microphone(
+            settings.timings, aggressiveness=settings.vad_aggressiveness, device_name=chosen
+        )
+    tray.offer_microphones(microphone.device_names, chosen)
+    tray.microphone_chosen.connect(microphone.choose_device)
+    tray.microphone_chosen.connect(partial(preferences.setValue, MICROPHONE_KEY))
+    caption = Caption()
+    highlight = Highlight() if on_windows else None
+    companion = Companion(settings) if settings.assistant else None
     app = App(
         settings,
         panel,
         mac,
-        Microphone(settings.timings),
+        microphone,
         transcriber,
         make_task,
-        Caption(),
+        caption,
         tray,
-        QSettings(ORGANIZATION, APP_NAME),
+        preferences,
         lambda: Conversation(
-            prompt, schema, compact_tokens=settings.compact_tokens, keep_turns=settings.keep_turns
+            prompt,
+            schema,
+            compact_tokens=settings.compact_tokens,
+            keep_turns=settings.keep_turns,
+            image_first=compact,
         ),
-        Sequences(settings.sessions_dir, settings.session_idle_s, settings.summary),
+        Sequences(
+            settings.sessions_dir,
+            settings.session_idle_s,
+            settings.summary,
+            save=settings.record_sessions,
+        ),
         partial(check_dexter, address),
+        FastPath(mac) if settings.fast_path and on_windows else None,
+        highlight,
+        companion,
     )
-    app.start()
-    qt.aboutToQuit.connect(app.quit)
-    exit_code = qt.exec()
-    panel.close()
-    instance.close()
-    sys.exit(exit_code)
+    if on_windows and companion is not None:
+        mac.hide_from_capture(companion.card.window)
+    if compact:
+        warm = Model(settings, TaskRecord(UnsavedRecord(), "warm"))
+        threading.Thread(target=warm.warm, args=(prompt,), name="warm", daemon=True).start()
+    if on_windows and highlight is not None:
+        mac.follow_cursor(highlight.press)
+        panel.typing_changed.connect(
+            lambda typing: typing and mac.bring_forward(int(panel.input_window.winId()))
+        )
+        for window in (panel.input_window, panel.notices_window, caption.window, highlight.window):
+            mac.hide_from_capture(window)
+    return app, panel

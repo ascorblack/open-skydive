@@ -31,3 +31,10 @@ dist/
 
 # Task notes
 docs/tasks/
+
+# Windows runtime: servers, weights, logs
+runtime/
+!.env.windows.example
+# The Windows scripts install exactly these versions
+!/uv.lock
+!/tts/uv.lock

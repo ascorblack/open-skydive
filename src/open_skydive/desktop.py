@@ -4,13 +4,14 @@ import hashlib
 import json
 import logging
 import math
+import re
 import threading
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass, replace
 from functools import cache, cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, get_args
 
 from dexter_client import (
     DEFAULT_TAKEOVER_S as TAKEOVER_S,
@@ -44,6 +45,7 @@ from dexter_client import (
     Refusal,
     RefusalReason,
     Report,
+    ScreenPoint,
     Scroll,
     ServerAddress,
     SessionState,
@@ -61,7 +63,9 @@ from dexter_client import (
 )
 from pydantic import BaseModel
 
+from open_skydive.agent.compact import GRID
 from open_skydive.agent.reply import DesktopAction, Edit
+from open_skydive.elements import TEXT, Element, find_element, risky
 
 if TYPE_CHECKING:
     from open_skydive.agent.reply import Look, Submit
@@ -69,6 +73,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 GATE_POLL_S = 0.05
+PLAIN_CLICK = re.compile(r'(?:Left-)?Click (?:on )?(?:the )?"([^"]+)"', re.IGNORECASE)
+CONFIRM_STEP = "«{}»?"
+SAME_TARGET_POINTS = 60
+SAME_ROW_POINTS = 14
+GRID_ERROR_POINTS = 4
+"""How far a place may move when it is written on the 0 to 1000 grid and read back."""
+PRESSED_KINDS = frozenset({"button", "menu", "link"})
 BATCH_ENDED_DURING_CHECK = "The batch ended during the check. Verify the current screen."
 HELD_DURING_REPLY = "The batch is held at {}. Nothing after it was added. Check the current screen."
 TYPING_PAUSE = "the user typing"
@@ -77,6 +88,9 @@ APPROVED = "approved"
 REJECTED = "rejected"
 POINTER_READY = "ready"
 CANCELLED = "cancelled"
+MAX_ELEMENTS = 80
+MAX_TITLES = 8
+COMPACT_IMAGE = ImageLimits(shown_side=1, max_side=1600, max_tokens=900, token_side=32)
 IMAGE_TOKEN_SIDE = 28
 IMAGE_MAX_SIDE = 2576
 IMAGE_MAX_TOKENS = 4784
@@ -190,6 +204,7 @@ class BatchStep:
     id: str
     label: str
     state: StepState
+    at: ScreenPoint | None = None
 
 
 @dataclass(frozen=True)
@@ -217,6 +232,27 @@ class Observation:
     steps: tuple[BatchStep, ...] = ()
     windows: tuple[WindowInfo, ...] = ()
     batch_size: int = 0
+    fetch_elements: Callable[[], tuple[Element, ...]] = tuple
+    grid: int | None = None
+
+    @cached_property
+    def elements(self) -> tuple[Element, ...]:
+        return self.fetch_elements()
+
+    @property
+    def element_lines(self) -> tuple[str, ...]:
+        """The controls on the frame, each with the x and y a click on it needs."""
+        rect = self.frame.rect
+        width, height = (
+            (self.grid, self.grid) if self.grid else (self.frame.width, self.frame.height)
+        )
+        lines = [
+            f"{e.kind} {json.dumps(e.label, ensure_ascii=False)} "
+            f"{(e.x - rect.x) * width // rect.w},{(e.y - rect.y) * height // rect.h}"
+            for e in self.elements
+            if self.frame.covers(ScreenPoint(e.x, e.y))
+        ]
+        return ("elements:", *lines[:MAX_ELEMENTS]) if lines else ()
 
     @property
     def pointer_ready(self) -> bool:
@@ -267,6 +303,8 @@ class Observation:
             )
         lines += [f"result: {line}" for line in self.results]
         lines += [f"refused: {line}" for line in self.refusals]
+        if self.grid:
+            return "\n".join([*lines, *self.window_lines()])
         area = self.frame.rect
         shown = (
             "the whole screen"
@@ -278,10 +316,15 @@ class Observation:
             "drag, move and scroll are pixels of this frame"
         )
         lines.extend(
-            f"window {w.id}: {json.dumps(w.label,ensure_ascii=False)} at {w.rect}"
+            f"window {w.id}: {json.dumps(w.label, ensure_ascii=False)} at {w.rect}"
             for w in self.windows
         )
         return "\n".join(lines)
+
+    def window_lines(self) -> list[str]:
+        """Titles only. A small model gets the front window as its screenshot."""
+        titles = [json.dumps(w.label, ensure_ascii=False) for w in self.windows]
+        return [f"open windows: {', '.join(titles[:MAX_TITLES])}"] if titles else []
 
     def batch_line(self) -> str:
         if self.held is not None:
@@ -299,20 +342,24 @@ ACTION_TEXT = {
     "type": lambda a: f"type {a.text!r}",
     "press_key": lambda a: f"press_key {'+'.join(a.keys)}",
     "wait": lambda a: f"wait {a.seconds:g} s",
+    "switch": lambda a: f"switch to {a.title!r}",
     "confirm": lambda a: f"confirm {a.question!r}, then {describe_action(a.action)}",
 }
 
 
 STEP_LABELS = {
     "pointer": lambda a: a.instruction,
-    "click": lambda a: f"{'Right-click' if a.button == 'right' else 'Click'} at {a.x}, {a.y}"
-    + (f" {a.count} times" if a.count > 1 else ""),
+    "click": lambda a: (
+        f"{'Right-click' if a.button == 'right' else 'Click'} at {a.x}, {a.y}"
+        + (f" {a.count} times" if a.count > 1 else "")
+    ),
     "drag": lambda a: f"Drag from {a.x}, {a.y} to {a.to_x}, {a.to_y}",
     "move": lambda a: f"Move the pointer to {a.x}, {a.y}",
     "scroll": lambda a: f"Scroll {'down' if a.notches < 0 else 'up'} at {a.x}, {a.y}",
     "type": lambda a: f'Type "{a.text}"',
     "press_key": lambda a: "Press " + " + ".join(a.keys),
     "wait": lambda a: f"Wait {a.seconds:g} s",
+    "switch": lambda a: f"Switch to {a.title}",
     "confirm": lambda a: step_label(a.action),
 }
 
@@ -394,8 +441,13 @@ class Desktop:
         wait_still_s: float,
         *,
         trace_dir: Path | None,
+        host: DesktopHost | None = None,
+        compact: bool = False,
     ) -> None:
         self.trace_dir = trace_dir
+        self.host = host
+        self.compact = compact
+        self.points: dict[str, ScreenPoint] = {}
         self.wait_still_s = wait_still_s
         self.pointer_retries = pointer_retries
         self.idle_replays = idle_replays
@@ -420,6 +472,9 @@ class Desktop:
         with self.guard:
             if self.closed or self.session is not None:
                 raise RuntimeError("a desktop opens once and cannot open after close")
+        self.connect()
+
+    def connect(self) -> None:
         session = open_session(
             self.adapter,
             self.address,
@@ -436,6 +491,22 @@ class Desktop:
         if closed:
             session.close()
             raise RuntimeError("the desktop was closed while it opened")
+
+    def follow_front_display(self) -> None:
+        """A session sees one display. When the work moved to another one, opens a session there."""
+        if self.host is None or not self.batch_finished():
+            return
+        session = self.require_open()
+        if not session.live() or self.host.front_display() == session.displays()[0]:
+            return
+        logger.info("desktop moves to another display")
+        events = list(session.report(0).events)
+        session.close()
+        with self.guard:
+            self.unread_events += events
+            self.batch = None
+            self.looking = None
+        self.connect()
 
     def close(self) -> None:
         logger.info("desktop close")
@@ -513,7 +584,17 @@ class Desktop:
             looking = self.looking
         if looking is not None and looking[0] == display:
             return looking[1]
+        if self.compact and self.host is not None:
+            return self.host.front_view(display)
         return display
+
+    def limits_of(self, display: Rect) -> ImageLimits:
+        return COMPACT_IMAGE if self.compact else point_size_limits(display)
+
+    def glance(self) -> bytes:
+        session = self.require_open()
+        display = session.displays()[0]
+        return session.frame(self.view_of(display), limits=self.limits_of(display)).jpeg
 
     def look(self, look: Look | None, observation: Observation) -> None:
         session = self.require_open()
@@ -544,6 +625,7 @@ class Desktop:
             self.reader.release()
 
     def read_observation(self, wait_s: float) -> Observation:
+        self.follow_front_display()
         session = self.require_open()
         report = session.report(wait_s)
         with self.guard:
@@ -551,7 +633,7 @@ class Desktop:
             self.unread_events = []
         display = session.displays()[0]
         view = self.view_of(display)
-        fetch_frame = cache(lambda: session.frame(view, limits=point_size_limits(display)))
+        fetch_frame = cache(lambda: session.frame(view, limits=self.limits_of(display)))
         results = self.read_results(events, fetch_frame)
         try:
             return self.build_observation(session, report, events, results, display, fetch_frame)
@@ -589,6 +671,8 @@ class Desktop:
             steps=self.steps_of(report, held),
             windows=session.windows(),
             batch_size=0 if self.batch is None else len(self.batch.ids),
+            fetch_elements=tuple if self.host is None else self.host.read_elements,
+            grid=GRID if self.compact else None,
         )
         if observation.results or observation.refusals or not observation.running:
             observation.capture()
@@ -619,7 +703,8 @@ class Desktop:
             for step in progress.pending:
                 states[step.id] = "queued"
         return tuple(
-            BatchStep(step_id, labels[step_id], state) for step_id, state in states.items()
+            BatchStep(step_id, labels[step_id], state, self.points.get(step_id))
+            for step_id, state in states.items()
         )
 
     def playing_line(self, report: Report) -> str:
@@ -761,10 +846,40 @@ class Desktop:
             )
         if any(tool in COORDINATE_TOOLS for tool in tools) and display != observation.display:
             raise StaleFrame
-        actions = [convert_action(reply, observation.frame, display, self) for reply in replies]
+        if observation.grid:
+            replies = [from_grid(reply, observation.frame, observation.grid) for reply in replies]
+        actions = [
+            self.guard_risky(
+                named_target(
+                    convert_action(reply, observation.frame, display, self),
+                    lambda: observation.elements,
+                ),
+                reply,
+                observation,
+            )
+            for reply in replies
+        ]
+        with self.guard:
+            self.points.update(
+                {
+                    reply.id: click.at
+                    for reply, action in zip(replies, actions, strict=True)
+                    if isinstance(click := plain_action(action), Click)
+                }
+            )
         with self.guard:
             self.gates += [a.gate for a in actions if isinstance(a, ConfirmedAction)]
         return actions
+
+    def guard_risky(self, action: Action, reply: DesktopAction, observation: Observation) -> Action:
+        """Asks the user before a step that may be hard to undo, whatever the model planned."""
+        if self.host is None or reply.tool == "confirm":
+            return action
+        target = risky_target(action, observation.elements)
+        if target is None:
+            return action
+        question = CONFIRM_STEP.format(target)
+        return ConfirmedAction(question, describe_action(reply), action, Gate(), id=reply.id)
 
     def require_open(self) -> DexterSession:
         with self.guard:
@@ -780,6 +895,156 @@ COORDINATE_TOOLS = frozenset(
     for model in ACTION_MODELS
     if "x" in model.model_fields or "area" in model.model_fields
 )
+
+
+class DesktopHost(Protocol):
+    """What the operating system can tell about the window in front."""
+
+    def read_elements(self) -> tuple[Element, ...]: ...
+
+    def press(self, element: Element) -> bool: ...
+
+    def front_view(self, display: Rect) -> Rect: ...
+
+    def front_display(self) -> Rect: ...
+
+    def switch_to(self, name: str) -> bool: ...
+
+    def require_input_allowed(self) -> None: ...
+
+    def borrowed_cursor(self) -> AbstractContextManager[None]: ...
+
+
+@dataclass(frozen=True)
+class NamedClick(Action):
+    """Clicks a control UI Automation can name, and leaves every other target to Dexter."""
+
+    label: str
+    host: DesktopHost
+    pointer: Pointer
+    tool: ClassVar[str] = "pointer"
+
+    def run(self, controls, stopped: threading.Event) -> object:
+        element = find_element(self.host.read_elements(), self.label)
+        if element is None or not inside(self.pointer.view, element):
+            return self.pointer.run(controls, stopped)
+        if self.host.press(element):
+            return None
+        return Click(ScreenPoint(element.x, element.y), "left", 1).run(controls, stopped)
+
+
+@dataclass(frozen=True)
+class HostInput(Action):
+    """Fails a step Windows would drop silently, and gives the user the cursor back after it.
+
+    Keys leave the cursor alone, so the user may keep moving it while the agent types. A click on
+    `element` goes through UI Automation when the control takes it, which needs no cursor at all.
+    """
+
+    host: DesktopHost
+    action: Action
+    element: Element | None = None
+    tool: ClassVar[str] = "input"
+
+    def run(self, controls, stopped: threading.Event) -> object:
+        self.host.require_input_allowed()
+        if isinstance(self.action, Type | Key):
+            return self.action.run(controls, stopped)
+        if self.element is not None and self.host.press(self.element):
+            return None
+        with self.host.borrowed_cursor():
+            return self.action.run(controls, stopped)
+
+
+@dataclass(frozen=True)
+class SwitchWindow(Action):
+    """Brings an open window to the front. The next observation is of the display it is on."""
+
+    title: str
+    host: DesktopHost
+    tool: ClassVar[str] = "switch"
+
+    def run(self, controls, stopped: threading.Event) -> object:
+        if not self.host.switch_to(self.title):
+            raise ValueError(f"no single open window is called {self.title!r}")
+        return None
+
+
+def inside(view: Rect | int, element: Element) -> bool:
+    if isinstance(view, int):
+        return True
+    return view.x <= element.x < view.x + view.w and view.y <= element.y < view.y + view.h
+
+
+def pointer_of(reply, frame: Frame, display: Rect, desktop: Desktop) -> Action:
+    pointer = Pointer(
+        reply.instruction,
+        pointer_view(reply, frame, display),
+        desktop.pointer_timeout_s,
+        EndRule.STATUS,
+        idle_s=desktop.idle_timeout_s,
+        timeout_retries=desktop.pointer_retries,
+        idle_replays=desktop.idle_replays,
+        id=reply.id,
+    )
+    named = PLAIN_CLICK.match(reply.instruction)
+    if desktop.host is None or named is None:
+        return pointer
+    return NamedClick(named.group(1), desktop.host, pointer, id=reply.id)
+
+
+def named_target(action: Action, elements: Callable[[], tuple[Element, ...]]) -> Action:
+    """Ties a plain left click to the control whose place the model copied from the list."""
+    if not isinstance(action, HostInput) or not isinstance(action.action, Click):
+        return action
+    click = action.action
+    if click.button != "left" or click.count != 1:
+        return action
+    for element in elements():
+        offset = max(abs(element.x - click.at.x), abs(element.y - click.at.y))
+        if element.kind != TEXT and offset <= GRID_ERROR_POINTS:
+            return replace(action, element=element)
+    return action
+
+
+def by_host(action: Action, desktop: Desktop) -> Action:
+    return action if desktop.host is None else HostInput(desktop.host, action, id=action.id)
+
+
+def plain_action(action: Action) -> Action:
+    return action.action if isinstance(action, HostInput) else action
+
+
+def risky_target(action: Action, elements: tuple[Element, ...]) -> str | None:
+    action = plain_action(action)
+    if isinstance(action, Key):
+        keys = {key.lower() for key in action.keys}
+        return "+".join(action.keys) if keys >= {"shift", "delete"} else None
+    if isinstance(action, NamedClick | Pointer):
+        text = action.label if isinstance(action, NamedClick) else action.instruction
+        return text if risky(text) else None
+    if not isinstance(action, Click):
+        return None
+    near = (
+        e
+        for e in elements
+        if abs(e.x - action.at.x) <= SAME_TARGET_POINTS
+        and abs(e.y - action.at.y) <= SAME_ROW_POINTS
+    )
+    return next((e.label for e in near if e.kind in PRESSED_KINDS and risky(e.label)), None)
+
+
+def from_grid(reply: DesktopAction, frame: Frame, grid: int) -> Any:
+    """Turns 0 to `grid` coordinates into pixels of the frame."""
+    if reply.tool == "confirm":
+        return reply.model_copy(update={"action": from_grid(reply.action, frame, grid)})
+    sides = {"x": frame.width, "to_x": frame.width, "y": frame.height, "to_y": frame.height}
+    pixels = {
+        name: min(getattr(reply, name) * side // grid, side - 1)
+        for name, side in sides.items()
+        if hasattr(reply, name)
+    }
+    return reply.model_copy(update=pixels) if pixels else reply
 
 
 def failure_text(error: BaseException | None, fetch_frame: Callable[[], Frame]) -> str:
@@ -806,24 +1071,28 @@ def key_of(reply, desktop: Desktop) -> Key:
     return Key(reply.keys, id=reply.id)
 
 
+def switch_of(reply, desktop: Desktop) -> SwitchWindow:
+    if desktop.host is None:
+        raise ValueError("this computer cannot switch windows by title")
+    return SwitchWindow(reply.title, desktop.host, id=reply.id)
+
+
 ACTIONS = {
-    "pointer": lambda r, f, d, desktop: Pointer(
-        r.instruction,
-        pointer_view(r, f, d),
-        desktop.pointer_timeout_s,
-        EndRule.STATUS,
-        idle_s=desktop.idle_timeout_s,
-        timeout_retries=desktop.pointer_retries,
-        idle_replays=desktop.idle_replays,
-        id=r.id,
+    "pointer": lambda r, f, d, desktop: by_host(pointer_of(r, f, d, desktop), desktop),
+    "click": lambda r, f, d, desktop: by_host(
+        Click(f.point(r.x, r.y), r.button, r.count, id=r.id), desktop
     ),
-    "click": lambda r, f, d, desktop: Click(f.point(r.x, r.y), r.button, r.count, id=r.id),
-    "drag": lambda r, f, d, desktop: Drag(f.point(r.x, r.y), f.point(r.to_x, r.to_y), id=r.id),
+    "drag": lambda r, f, d, desktop: by_host(
+        Drag(f.point(r.x, r.y), f.point(r.to_x, r.to_y), id=r.id), desktop
+    ),
     "move": lambda r, f, d, desktop: Move(f.point(r.x, r.y), id=r.id),
-    "scroll": lambda r, f, d, desktop: Scroll(f.point(r.x, r.y), r.notches, id=r.id),
-    "type": lambda r, f, d, desktop: Type(r.text, id=r.id),
-    "press_key": lambda r, f, d, desktop: key_of(r, desktop),
+    "scroll": lambda r, f, d, desktop: by_host(
+        Scroll(f.point(r.x, r.y), r.notches, id=r.id), desktop
+    ),
+    "type": lambda r, f, d, desktop: by_host(Type(r.text, id=r.id), desktop),
+    "press_key": lambda r, f, d, desktop: by_host(key_of(r, desktop), desktop),
     "wait": lambda r, f, d, desktop: wait_of(r, desktop),
+    "switch": lambda r, f, d, desktop: switch_of(r, desktop),
     "confirm": lambda r, f, d, desktop: ConfirmedAction(
         r.question,
         describe_action(r.action),

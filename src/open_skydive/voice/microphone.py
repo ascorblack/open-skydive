@@ -1,3 +1,4 @@
+import dataclasses
 import itertools
 import math
 from collections import deque
@@ -8,7 +9,7 @@ from enum import Enum
 import numpy as np
 import webrtcvad
 from PySide6.QtCore import QCoreApplication, QIODevice, QMicrophonePermission, QObject, Qt, Signal
-from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSource, QMediaDevices
+from PySide6.QtMultimedia import QAudio, QAudioDevice, QAudioFormat, QAudioSource, QMediaDevices
 
 from open_skydive.settings import Timings
 
@@ -111,11 +112,17 @@ class SegmentEvent:
     kind: SegmentKind
     utterance_id: int
     pcm: bytes = b""
+    settled: bool = False
 
 
 class UtteranceSegmenter:
-    def __init__(self, timings: Timings, utterance_ids: Iterator[int] | None = None):
-        self._vad = webrtcvad.Vad(VAD_AGGRESSIVENESS)
+    def __init__(
+        self,
+        timings: Timings,
+        utterance_ids: Iterator[int] | None = None,
+        aggressiveness: int = VAD_AGGRESSIVENESS,
+    ):
+        self._vad = webrtcvad.Vad(aggressiveness)
         self._snapshot_frames = count_frames(timings.snapshot_interval_ms)
         self._pause_snapshot_frames = count_frames(timings.pause_snapshot_ms)
         self._end_pause_frames = count_frames(timings.end_pause_ms)
@@ -184,10 +191,19 @@ class UtteranceSegmenter:
             and self._silent_run == self._pause_snapshot_frames
             and self._speech_since_snapshot
         ):
-            events.append(self._snapshot())
+            events.append(dataclasses.replace(self._snapshot(), settled=True))
         if self._silent_run >= self._end_pause_frames:
             events.extend(self._finish())
         return events
+
+    def finish_early(self, utterance_id: int) -> list[SegmentEvent]:
+        """Ends the utterance during a pause. Speech that already went on keeps it open."""
+        if self._frames and self._silent_run and self._utterance_id == utterance_id:
+            return self._finish()
+        return []
+
+    def finish_current(self) -> list[SegmentEvent]:
+        return self._finish() if self._frames else []
 
     def _finish(self) -> list[SegmentEvent]:
         events = []
@@ -219,15 +235,30 @@ class _Capture:
 class Microphone(QObject):
     speech_started = Signal(int)
     snapshot = Signal(int, bytes)
+    paused = Signal(int, bytes)
     finished = Signal(int, bytes)
     error = Signal(str)
 
-    def __init__(self, timings: Timings, parent: QObject | None = None):
+    def __init__(
+        self,
+        timings: Timings,
+        parent: QObject | None = None,
+        *,
+        aggressiveness: int = VAD_AGGRESSIVENESS,
+        device_name: str = "",
+    ):
         super().__init__(parent)
+        self._aggressiveness = aggressiveness
+        self._device_name = device_name
         self._timings = timings
         self._utterance_ids = itertools.count(1)
         self._wanted = False
+        self._deaf = False
         self._capture: _Capture | None = None
+
+    def set_deaf(self, deaf: bool) -> None:  # noqa: FBT001
+        """Hears silence while the assistant speaks, so it does not answer its own voice."""
+        self._deaf = deaf
 
     def start(self) -> None:
         if self._wanted:
@@ -250,6 +281,36 @@ class Microphone(QObject):
             return []
         return [] if status == Qt.PermissionStatus.Granted else [MICROPHONE_PERMISSION]
 
+    @staticmethod
+    def device_names() -> list[str]:
+        return [device.description() for device in QMediaDevices.audioInputs()]
+
+    def choose_device(self, name: str) -> None:
+        """Picks the input by its name. An empty name follows the system default."""
+        self._device_name = name
+        if self._capture is not None:
+            self.stop()
+            self.start()
+
+    def _device(self) -> QAudioDevice:
+        if self._device_name:
+            for device in QMediaDevices.audioInputs():
+                if device.description() == self._device_name:
+                    return device
+        return QMediaDevices.defaultAudioInput()
+
+    def finish_early(self, utterance_id: int) -> None:
+        if self._capture is not None:
+            for event in self._capture.segmenter.finish_early(utterance_id):
+                self._emit(event)
+
+    def finish_and_stop(self) -> None:
+        """Hands over what was said so far, for a push-to-talk key that went up."""
+        events = [] if self._capture is None else self._capture.segmenter.finish_current()
+        self.stop()
+        for event in events:
+            self._emit(event)
+
     def stop(self) -> None:
         self._wanted = False
         capture, self._capture = self._capture, None
@@ -267,7 +328,7 @@ class Microphone(QObject):
         if status != Qt.PermissionStatus.Granted:
             self._fail(MICROPHONE_DENIED)
             return
-        device = QMediaDevices.defaultAudioInput()
+        device = self._device()
         if device.isNull():
             self._fail(MICROPHONE_MISSING)
             return
@@ -286,7 +347,10 @@ class Microphone(QObject):
             self._fail(MICROPHONE_LOST)
             return
         self._capture = _Capture(
-            source, audio_input, converter, UtteranceSegmenter(self._timings, self._utterance_ids)
+            source,
+            audio_input,
+            converter,
+            UtteranceSegmenter(self._timings, self._utterance_ids, self._aggressiveness),
         )
         audio_input.readyRead.connect(self._on_ready_read)
 
@@ -295,6 +359,8 @@ class Microphone(QObject):
         if capture is None:
             return
         pcm = capture.converter.feed(capture.input.readAll().data())
+        if self._deaf:
+            pcm = bytes(len(pcm))
         for event in capture.segmenter.feed_events(pcm):
             self._emit(event)
 
@@ -302,6 +368,8 @@ class Microphone(QObject):
         match event.kind:
             case SegmentKind.STARTED:
                 self.speech_started.emit(event.utterance_id)
+            case SegmentKind.SNAPSHOT if event.settled:
+                self.paused.emit(event.utterance_id, event.pcm)
             case SegmentKind.SNAPSHOT:
                 self.snapshot.emit(event.utterance_id, event.pcm)
             case SegmentKind.FINISHED:

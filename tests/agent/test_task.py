@@ -112,6 +112,7 @@ class Observation:
     steps: tuple = ()
     active: str | None = None
     batch_size: int = 0
+    element_lines: tuple = ()
 
     @property
     def key(self):
@@ -2287,8 +2288,9 @@ def test_recorded_speech_reaches_the_player_before_the_last_correction(monkeypat
             gate.set()
             await h.until(lambda: all(s.state == "done" for s in h.desktop.board()), "all actions")
             await h.until(
-                lambda: "right_label type 'Bob': done"
-                in h.model.requests[-1][-1]["content"][0]["text"],
+                lambda: (
+                    "right_label type 'Bob': done" in h.model.requests[-1][-1]["content"][0]["text"]
+                ),
                 "final observation",
             )
             plan = [dict(item, done=True) for item in drawing(5)["plan"]]
@@ -2341,8 +2343,12 @@ def test_five_concurrent_replies_reach_one_drawing(task_record, order):
                 await h.until(lambda: h.desktop.edits, "edit")
             h.desktop.show(False, results=("done",))
             await h.until(
-                lambda: "done"
-                in h.model.requests[-1][-1]["content"][0]["text"].split("Through instruction")[0],
+                lambda: (
+                    "done"
+                    in h.model.requests[-1][-1]["content"][0]["text"].split("Through instruction")[
+                        0
+                    ]
+                ),
                 "verification",
             )
             h.model.waiting[-1].set_result(

@@ -13,7 +13,9 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from open_skydive.agent.compact import COMPACT_FORMAT
 from open_skydive.session_record import EventKind, Usage
+from open_skydive.timing import mark
 
 if TYPE_CHECKING:
     from open_skydive.session_record import TaskRecord
@@ -85,6 +87,9 @@ class Purpose(StrEnum):
     VERDICT = "verdict"
 
 
+DECISIONS = frozenset({Purpose.TURN, Purpose.RECONCILE})
+
+
 class Verdict(StrEnum):
     APPROVE = "approve"
     REJECT = "reject"
@@ -142,6 +147,7 @@ class Model:
         self._key = settings.openai_api_key.get_secret_value()
         self._model = settings.openai_model
         self._params = dict(settings.openai_model_params)
+        self._compact = settings.planner_profile == "compact"
         self._record = record
         self._retries = settings.model_retries
         self._sleep = sleep
@@ -164,7 +170,7 @@ class Model:
             input=items,
             store=False,
             include=INCLUDE_REASONING,
-            text=JSON_OBJECT,
+            text=COMPACT_FORMAT if self._compact and purpose in DECISIONS else JSON_OBJECT,
             stream=True,
         )
         self._record.event(
@@ -175,6 +181,7 @@ class Model:
             input=recorded_input(items, self._record),
         )
         started = time.monotonic()
+        mark("model_request", purpose=purpose)
         try:
             payload, reply = await self._send(request.body(self._params), on_text)
         except ModelError as error:
@@ -200,6 +207,32 @@ class Model:
         )
         self._record.add_usage(purpose.value, reply.usage)
         return reply
+
+    def warm(self, prompt: str) -> None:
+        """Loads the prompt into the server's cache once, when the app starts."""
+
+        async def send() -> None:
+            user = {"role": "user", "content": "Wait for the instruction."}
+            await self.prefill([{"role": "system", "content": prompt}, user])
+            await self.aclose()
+
+        asyncio.run(send())
+
+    async def prefill(self, items: list[dict]) -> None:
+        """Lets a local server read the prompt and the screenshot before the words are known."""
+        body = {
+            **self._params,
+            "model": self._model,
+            "input": items,
+            "store": False,
+            "stream": False,
+            "max_output_tokens": 1,
+        }
+        headers = {"Authorization": f"Bearer {self._key}"}
+        try:
+            await self._client.post(self._url, json=body, headers=headers)
+        except httpx.HTTPError as error:
+            logger.info("prefill did not finish: %r", error)
 
     async def summarize(self, history: list[dict]) -> str:
         prompt = (
@@ -309,6 +342,8 @@ class Model:
                 raise ModelError(
                     self._redact(f"model stream ended with {kind}: {json.dumps(event)}")
                 )
+            if not text and kind == TEXT_DELTA:
+                mark("model_first_token")
             text = grown_text(text, event)
             if kind == TEXT_DELTA and on_text is not None:
                 await on_text(text)

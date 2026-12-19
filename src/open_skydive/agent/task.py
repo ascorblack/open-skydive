@@ -35,6 +35,7 @@ from open_skydive.agent.reply import (
     Continue,
     Edit,
     Finish,
+    HandOver,
     Reply,
     ReplyError,
     Say,
@@ -47,6 +48,7 @@ from open_skydive.agent.reply import (
 )
 from open_skydive.desktop import ActionRefused, ApprovalStale, report_lines
 from open_skydive.session_record import EventKind, call_fields
+from open_skydive.timing import mark
 
 if TYPE_CHECKING:
     from open_skydive.agent.conversation import Conversation
@@ -67,6 +69,7 @@ CONFIRM_CHOICES = ("Yes", "No")
 CONFIRM_VERDICTS = (Verdict.APPROVE, Verdict.REJECT)
 REST_SUFFIX = "-rest"
 NO_WAIT_S = 0.0
+PREFILL_TEXT = "Wait for the instruction."
 MS_PER_S = 1000
 
 
@@ -87,7 +90,11 @@ class Task:
         lookahead_steps: int,
         pointer_notices: PointerNotices,
         restore_focus: Callable[[], None] | None = None,
+        prefill: bool = False,
+        recall: Callable[[str], tuple[str, ...]] | None = None,
     ) -> None:
+        self._prefills = prefill
+        self._recall = recall
         self._desktop = desktop
         self._record = record
         self._observed: dict | None = None
@@ -243,10 +250,13 @@ class Task:
     async def _converse(self) -> None:
         await self._call(self._open_desktop)
         watcher = asyncio.create_task(self._watch_steps())
+        prefill = asyncio.create_task(self._prefill()) if self._prefills else None
         try:
             await self._play()
         finally:
             watcher.cancel()
+            if prefill is not None:
+                prefill.cancel()
             futures: list[asyncio.Task] = [
                 c.future for c in self._calls.values() if c.future is not None
             ]
@@ -260,6 +270,11 @@ class Task:
             for future in futures:
                 future.cancel()
             await asyncio.gather(watcher, *futures, return_exceptions=True)
+
+    async def _prefill(self) -> None:
+        jpeg = await asyncio.to_thread(self._desktop.glance)
+        if not self._instructions:
+            await self._model.prefill(self._conversation.messages(PREFILL_TEXT, jpeg))
 
     async def _watch_steps(self) -> None:
         while True:
@@ -397,7 +412,7 @@ class Task:
         conflicts: list[Conflict] | None = None,
         lookahead: tuple[str, ...] = (),
     ) -> None:
-        screen, jpeg = await self._call(self._read_screen, observation)
+        screen, elements, jpeg = await self._call(self._read_screen, observation)
         self._counter += 1
         seq = len(self._instructions)
         for_speech, self._unheard = self._unheard, False
@@ -413,7 +428,10 @@ class Task:
                 "\nReconcile these unexecuted proposals against the current screen:\n"
                 + "\n".join(c.describe() for c in conflicts)
             )
-        messages = self._conversation.messages(state, jpeg)
+        notes: tuple[str, ...] = ()
+        if self._recall is not None and self._instructions:
+            notes = await asyncio.to_thread(self._recall, self._instructions[-1].text)
+        messages = self._conversation.messages("\n".join((*elements, *notes, state)), jpeg)
         call = Call(
             self._counter,
             seq,
@@ -561,6 +579,7 @@ class Task:
 
     def _first_action(self, call: Call, reply: Reply) -> None:
         if proposed_actions(reply) and not call.first_action:
+            mark("first_action")
             call.first_action = True
             self._record.event(
                 EventKind.FIRST_ACTION, **call.fields, action_id=proposed_actions(reply)[0].id
@@ -594,6 +613,9 @@ class Task:
         match reply:
             case Finish():
                 await self._finish(reply)
+            case HandOver():
+                if self._close_intake_unless_unread():
+                    await self._end(TaskEvent("assistant", ""), stop_batch=True)
             case Ask():
                 self._on_ask(reply)
             case StopBatch():
@@ -773,8 +795,8 @@ class Task:
         return bool(self._plan.sent) and (bool(call.lookahead) or not seen)
 
     @staticmethod
-    def _read_screen(observation: Observation) -> tuple[str, bytes]:
-        return observation.state, observation.jpeg
+    def _read_screen(observation: Observation) -> tuple[str, tuple[str, ...], bytes]:
+        return observation.state, observation.element_lines, observation.jpeg
 
     def _apply_unless_stopped(
         self, reply: Submit | Edit, observation: Observation, *, keep_hold: bool = False
@@ -797,6 +819,7 @@ class Task:
         self._desktop.open()
         self._ready = True
         logger.info("desktop ready")
+        mark("desktop_ready")
         self._record.event(EventKind.DESKTOP_READY)
 
     def _route_messages(self) -> None:

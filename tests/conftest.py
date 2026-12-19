@@ -1,9 +1,21 @@
+import sys
 import time
 
 import pytest
 from dexter_client import MouseButton, Press, ScreenPoint
 
 from open_skydive.session_record import SessionRecord, TaskRecord
+
+if sys.platform == "win32":
+    # These import Quartz or MLX, which exist on a Mac only.
+    collect_ignore = [
+        "adapters/test_mac.py",
+        "adapters/test_mac_mouse.py",
+        "test_bundle.py",
+        "test_signing.py",
+        "voice/test_transcription.py",
+        "voice/test_whisper.py",
+    ]
 
 
 @pytest.fixture

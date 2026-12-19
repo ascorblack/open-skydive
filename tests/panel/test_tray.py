@@ -1,4 +1,5 @@
 import os
+import sys
 
 import pytest
 from PySide6.QtCore import QSize
@@ -28,6 +29,7 @@ def test_the_menu_holds_the_items_in_order(tray):
         "Show batch steps",
         "Show my speech",
         "New conversation",
+        "Microphone",
         "Open settings file",
         "Quit",
     ]
@@ -90,9 +92,10 @@ def test_the_icon_is_a_monochrome_template_mask(qtbot):
         if image.pixelColor(x, y).alpha() > 0
     }
 
-    assert icon.isMask()
+    assert icon.isMask() == (sys.platform == "darwin")
     assert isinstance(icon, QIcon)
-    assert colors == {0}
+    if sys.platform == "darwin":
+        assert colors == {0}
 
 
 def test_showing_without_a_system_tray_fails_loud(tray, monkeypatch):

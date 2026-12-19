@@ -46,7 +46,7 @@ Window {
     onShowStepsChanged: syncSteps()
 
     visible: shown && (notices.length > 0 || stepModel.count > 0)
-    flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
+    flags: (Qt.platform.os === "windows" ? Qt.Tool : 0) | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
         | Qt.WindowTransparentForInput
     color: "transparent"
     width: noticeWidth + 2 * margin

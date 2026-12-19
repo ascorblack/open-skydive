@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from dexter_client import MAX_POINTER_TIMEOUT_S, ServerAddress
@@ -60,13 +60,25 @@ class Settings(BaseSettings):
     dexter_pointer_timeout_s: float = Field(2.0, gt=0, le=MAX_POINTER_TIMEOUT_S)
     wait_still_s: float = Field(1.0, gt=0)
     dexter_api_key: SecretStr | None = None
+    planner_profile: Literal["full", "compact"] = "full"
+    fast_path: bool = False
+    assistant: bool = False
+    memory_dir: Path = Path("~/OpenSkydive/Memory")
+    journal: bool = True
+    voice_url: str = ""
+    voice: str = "serena"
+    voice_interrupt: bool = False
     speech_backend: SpeechBackend = "parakeet"
     speech_model: str = "mlx-community/parakeet-tdt-0.6b-v2"
     listen_shortcut: str = "alt_r"
+    listen_mode: Literal["toggle", "hold"] = "toggle"
+    microphone: str = ""
+    vad_aggressiveness: int = Field(3, ge=0, le=3)
     snapshot_interval_ms: PositiveInt = 300
     pause_snapshot_ms: PositiveInt = 90
     end_pause_ms: PositiveInt = 700
     observe_wait_ms: PositiveInt = 50
+    record_sessions: bool = True
     sessions_dir: Path = Path("tmp/sessions")
     session_idle_s: PositiveInt = 300
 

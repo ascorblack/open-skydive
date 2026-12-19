@@ -28,7 +28,7 @@ def text_of(message: dict) -> str:
     content = message["content"]
     if isinstance(content, str):
         return content
-    return "\n".join(part["text"] for part in content if part["type"] == "input_text")
+    return "\n".join(part["text"] for part in content if part["type"] != "input_image")
 
 
 def test_system_message_holds_prompt_and_schema():
@@ -68,7 +68,7 @@ def test_turns_keep_their_order_and_text():
     roles = [message["role"] for message in messages]
     assert roles == ["system", "user", "assistant", "user", "user"]
     assert "write a heading" in text_of(messages[1])
-    assert messages[2]["content"] == '{"kind": "continue"}'
+    assert text_of(messages[2]) == '{"kind": "continue"}'
     assert "make it bold instead" in text_of(messages[3])
     assert "and center it" in text_of(messages[4])
 

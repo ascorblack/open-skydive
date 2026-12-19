@@ -23,7 +23,7 @@ from vla_client.session import PointerHow
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import open_skydive.app as app_module
-from open_skydive.adapters.mac import InputMonitoringMissing
+from open_skydive.adapters.keys import InputMonitoringMissing
 from open_skydive.agent.conversation import Conversation
 from open_skydive.agent.model import Model, Verdict
 from open_skydive.agent.reply import load_prompt, reply_schema
@@ -263,7 +263,7 @@ class FakeMac:
     def cursor(self):
         return self.cursor_at
 
-    def start(self, shortcut, toggle, stop, panel, panel_mouse_failed):
+    def start(self, shortcut, toggle, stop, panel, panel_mouse_failed, hold=None):
         if self.start_error is not None:
             raise self.start_error
         self.panel.calls.append("mac.start")
@@ -285,6 +285,7 @@ class FakeMac:
 class FakeMicrophone(QObject):
     speech_started = Signal(int)
     snapshot = Signal(int, bytes)
+    paused = Signal(int, bytes)
     silence = Signal(int, int, int)
     finished = Signal(int, bytes)
     error = Signal(str)
@@ -398,6 +399,9 @@ def rig(qtbot, monkeypatch, tmp_path):
         dexter_server_url="ws://127.0.0.1:8765/ws",
         listen_shortcut="alt_r",
         timings=TIMINGS,
+        listen_mode="toggle",
+        record_sessions=True,
+        voice_interrupt=False,
     )
     caption = FakeCaption()
     tray = FakeTray()
@@ -456,7 +460,7 @@ def test_start_shows_the_model_and_where_data_goes_before_any_task(rig):
     assert kind == "set_model"
     assert "demo-model" in text
     assert "https://models.example.com/v1" in text
-    assert "Audio stays on this Mac" in text
+    assert "Audio stays on this" in text
     assert rig.panel.calls[1:] == ["mac.place", "show", "mac.start"]
     assert rig.mac.guarded_panel is rig.panel.input_window
     rig.mac.panel_mouse_failed("The panel stopped taking your clicks: tap gone")
@@ -656,15 +660,21 @@ def test_the_tray_quit_item_quits(rig):
 
 def test_the_tray_settings_item_opens_the_env_file_in_the_default_text_editor(rig, monkeypatch):
     calls = []
+    windows = sys.platform == "win32"
     monkeypatch.setattr(
-        app_module.subprocess, "run", lambda command, **kwargs: calls.append(command)
+        app_module.subprocess,
+        "Popen" if windows else "run",
+        lambda command, **kwargs: calls.append(command),
     )
 
     rig.tray.settings_requested.emit()
 
-    assert calls == [["open", "-t", str(Path(".env").resolve())]]
+    assert calls == [
+        [*(["notepad.exe"] if windows else ["open", "-t"]), str(Path(".env").resolve())]
+    ]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Notepad reports a missing file itself")
 def test_a_settings_file_that_does_not_open_shows_a_notice(rig, monkeypatch):
     def refuse(command, **kwargs):
         raise subprocess.CalledProcessError(1, command, stderr="The file does not exist.\n")
@@ -1649,6 +1659,7 @@ class StubObservation:
     steps: tuple = ()
     pointer_problem: object = None
     pointer_ready: bool = False
+    element_lines: tuple = ()
     batch_size: int = 0
 
     @property
@@ -1943,7 +1954,8 @@ def test_a_steer_spoken_during_a_pending_model_call_starts_before_its_reply(
 
     assert not gate.is_set()
     assert stack.endpoint.cancelled == 0
-    assert "to the task (answer to None): Make the title Agenda" in caplog.text
+    assert "to the task (answer to None): 21 characters" in caplog.text
+    assert "Make the title Agenda" not in caplog.text
     assert not any("Make the title Agenda" in text for text in stack.endpoint.user_texts(1))
     assert any("Make the title Agenda" in text for text in stack.endpoint.user_texts(2))
     assert "stop_batch" not in stack.desktops[0].calls

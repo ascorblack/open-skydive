@@ -215,10 +215,10 @@ def test_reasoning_of_reply_one_precedes_reply_one_in_request_two(make_settings,
     asyncio.run(go())
 
     second = bodies[1]["input"]
-    kinds = [item.get("type", item.get("role")) for item in second]
+    kinds = [item.get("role", item.get("type")) for item in second]
     assert kinds == ["system", "user", "reasoning", "assistant", "user"]
     assert second[2] == reasoning[0]
-    assert second[3]["content"] == '{"kind": "continue"}'
+    assert second[3]["content"] == [{"type": "output_text", "text": '{"kind": "continue"}'}]
     [image] = [part for part in second[-1]["content"] if part["type"] == "input_image"]
     assert image["image_url"].startswith("data:image/jpeg;base64,")
     assert "image_url" not in json.dumps(second[:-1])

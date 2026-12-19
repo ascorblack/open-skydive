@@ -1,3 +1,7 @@
+import sys
+from collections.abc import Callable
+from functools import partial
+
 from PySide6.QtCore import QObject, QRectF, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
@@ -9,23 +13,27 @@ RING_INSET = 4.0
 DOT_INSET = 8.0
 
 
+INK = "#ff7a3d" if sys.platform == "win32" else "black"
+
+
 def draw_template_icon() -> QIcon:
+    """macOS recolours the black template. Windows shows it as drawn on a light or dark bar."""
     size = ICON_POINTS * ICON_SCALE
     pixmap = QPixmap(size, size)
     pixmap.setDevicePixelRatio(ICON_SCALE)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(QPen(QColor("black"), RING_WIDTH))
+    painter.setPen(QPen(QColor(INK), RING_WIDTH))
     ring_side = ICON_POINTS - 2 * RING_INSET
     painter.drawEllipse(QRectF(RING_INSET, RING_INSET, ring_side, ring_side))
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor("black"))
+    painter.setBrush(QColor(INK))
     dot_side = ICON_POINTS - 2 * DOT_INSET
     painter.drawEllipse(QRectF(DOT_INSET, DOT_INSET, dot_side, dot_side))
     painter.end()
     icon = QIcon(pixmap)
-    icon.setIsMask(True)
+    icon.setIsMask(sys.platform == "darwin")
     return icon
 
 
@@ -36,6 +44,7 @@ class Tray(QObject):
     new_conversation_requested = Signal()
     settings_requested = Signal()
     quit_requested = Signal()
+    microphone_chosen = Signal(str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -46,6 +55,7 @@ class Tray(QObject):
         self._batch_steps = self._add_checkable("Show batch steps")
         self._speech = self._add_checkable("Show my speech")
         self._new_conversation = self._menu.addAction("New conversation")
+        self._microphones = self._menu.addMenu("Microphone")
         self._menu.addSeparator()
         self._settings = self._menu.addAction("Open settings file")
         self._menu.addSeparator()
@@ -57,6 +67,23 @@ class Tray(QObject):
         self._settings.triggered.connect(self.settings_requested)
         self._quit.triggered.connect(self.quit_requested)
         self._icon.setContextMenu(self._menu)
+
+    def offer_microphones(self, list_names: Callable[[], list[str]], chosen: str) -> None:
+        """Lists the inputs each time the menu opens, because they come and go."""
+        self._chosen_microphone = chosen
+        self._microphones.aboutToShow.connect(lambda: self._fill_microphones(list_names()))
+
+    def _fill_microphones(self, names: list[str]) -> None:
+        self._microphones.clear()
+        for name in ("", *names):
+            action = self._microphones.addAction(name or "System default")
+            action.setCheckable(True)
+            action.setChecked(name == self._chosen_microphone)
+            action.triggered.connect(partial(self._choose_microphone, name))
+
+    def _choose_microphone(self, name: str) -> None:
+        self._chosen_microphone = name
+        self.microphone_chosen.emit(name)
 
     @property
     def menu(self) -> QMenu:
